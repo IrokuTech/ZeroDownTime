@@ -1,6 +1,6 @@
 # ZeroDownTime
 
-Plataforma DevOps completa para una aplicación web en Go: contenerización con Docker, CI/CD con Jenkins, despliegue sin cortes en Kubernetes sobre AWS EC2, proxy inverso con Nginx y monitorización con Prometheus, Grafana y alertas en Discord.
+Plataforma DevOps completa para una aplicación web en Go: contenerización con Docker, CI/CD con Jenkins, despliegue sin cortes en Kubernetes sobre AWS EC2, proxy inverso con Nginx, monitorización con Prometheus y Grafana, logs centralizados con Loki y alertas en Discord.
 
 Proyecto desarrollado en la asignatura *DevOps y Cloud Computing* (UOC).
 
@@ -15,6 +15,7 @@ flowchart LR
         jenkins["Jenkins<br/>Multibranch Pipeline"]
         nginx["Nginx<br/>:80 y :8081"]
         ne["Node Exporter<br/>127.0.0.1:9100"]
+        alloy["Grafana Alloy<br/>journald, syslog, auth, Nginx, pods"]
         subgraph mk["Minikube · Kubernetes"]
             svcP["Service produccion<br/>NodePort 30080"]
             svcT["Service pruebas<br/>NodePort 30081"]
@@ -42,17 +43,21 @@ flowchart LR
         bb["blackbox_exporter"]
         am["Alertmanager"]
         graf["Grafana"]
+        loki["Loki"]
     end
 
     tunel -.->|SSH cifrado| ne
     tunel -.->|SSH cifrado| svcP
     tunel -.->|SSH cifrado| svcT
+    alloy -.->|SSH inverso| tunel
+    tunel --> loki
     prom --> tunel
     prom --> bb
     bb --> tunel
     prom --> am
     am --> discord["Discord"]
     graf --> prom
+    graf --> loki
 ```
 
 ## Stack
@@ -65,7 +70,7 @@ flowchart LR
 | Orquestación | Kubernetes (Minikube), Deployments con `RollingUpdate`, Services `NodePort` |
 | Infraestructura | AWS EC2 (m7i-flex.large), IP elástica, Security Groups |
 | Red | Nginx como proxy inverso |
-| Observabilidad | Prometheus, Node Exporter, blackbox_exporter, Grafana, Alertmanager, Discord |
+| Observabilidad | Prometheus, Node Exporter, blackbox_exporter, Grafana, Alertmanager, Discord, Loki, Grafana Alloy |
 
 ## Estructura del repositorio
 
@@ -77,12 +82,13 @@ flowchart LR
 ├── k8s/                           Deployment (2 réplicas, sondas, RollingUpdate) y Service (NodePort)
 ├── infra/nginx/                   Proxy inverso hacia los Services de Kubernetes
 ├── monitoring/                    Stack de monitorización (Docker Compose)
-│   ├── ec2/                       Servicio systemd de Node Exporter para la EC2
-│   ├── tunel/                     Contenedor con el túnel SSH hacia la EC2
+│   ├── ec2/                       Servicio systemd de Node Exporter y configuración de Alloy para la EC2
+│   ├── tunel/                     Contenedor con el túnel SSH hacia la EC2 (directo e inverso)
 │   ├── prometheus/                Configuración y reglas de alerta
 │   ├── alertmanager/              Rutas y plantilla de notificaciones a Discord
 │   ├── blackbox/                  Comprobaciones HTTP de /health
-│   └── grafana/                   Fuente de datos y dashboards aprovisionados
+│   ├── loki/                      Almacén de logs (retención de 7 días)
+│   └── grafana/                   Fuentes de datos y dashboards aprovisionados
 └── docs/img/                      Capturas del proyecto
 ```
 
@@ -131,7 +137,7 @@ Resultados medidos: al eliminar un pod con tráfico continuo, 120 peticiones cor
 
 Prometheus y Grafana se ejecutan en el equipo local con Docker Compose. **Node Exporter solo escucha en `127.0.0.1` de la EC2** y Prometheus accede a él a través de un **túnel SSH** que corre como un contenedor más del stack. Así no se abre ningún puerto adicional en el Security Group y el tráfico de métricas viaja cifrado. El mismo túnel permite a blackbox_exporter comprobar `/health` en los dos entornos.
 
-Grafana carga automáticamente la fuente de datos y un panel propio con indicadores de estado, gauges de CPU, memoria y disco, y series temporales de CPU, memoria, red, carga, disco y servicios de systemd.
+Grafana carga automáticamente las fuentes de datos y un panel propio con indicadores de estado, gauges de CPU, memoria y disco, series temporales de CPU, memoria, red, carga, disco y servicios de systemd, uso por sistema de ficheros y paneles construidos a partir de los logs (peticiones por código HTTP, accesos SSH, errores del sistema y logs de la aplicación).
 
 ![Panel de Grafana](docs/img/grafana-panel.png)
 
@@ -154,6 +160,16 @@ Alertmanager agrupa las alertas y las notifica en Discord, incluida su resoluci�
 
 ![Alertas en Discord](docs/img/discord-alertas.png)
 
+### Logs centralizados
+
+**Grafana Alloy** recoge en la EC2 el journal de systemd, `/var/log/syslog`, `/var/log/auth.log`, los logs de Nginx y los de los pods de producción y pruebas (a través de la API de Kubernetes), y los envía a **Loki**, que se ejecuta en el equipo local. Para no abrir ningún puerto, el contenedor del túnel abre también un **túnel SSH inverso** (`-R 127.0.0.1:3100:loki:3100`): en la EC2, `127.0.0.1:3100` lleva directamente a Loki.
+
+Con LogQL se consultan desde Grafana, junto a las métricas. Algunos resultados de un periodo de 24 horas con tráfico continuo:
+
+- 0 intentos de acceso SSH fallidos: el puerto 22 solo admite una IP concreta.
+- Las peticiones de producción se reparten al 50 % entre las dos réplicas.
+- Al detener Node Exporter, la caída de la métrica `up` coincide con los errores de conexión que registra `sshd` cada 15 segundos, lo que indica que el túnel sigue activo y el fallo está en el servicio.
+
 ### Hallazgo durante las pruebas
 
 La prueba de memoria (92 % de uso en una instancia sin swap) dejó el nodo de Kubernetes en `NotReady` durante aproximadamente un minuto, y la aplicación de producción dejó de responder a pesar de tener 2 réplicas. Al cruzar métricas y logs (`journalctl`, eventos de Kubernetes y el error `leaderelection lost` de `storage-provisioner`) se concluyó que las réplicas protegen frente a la caída de un pod, pero no frente al agotamiento de recursos del único nodo, que además comparte la instancia con Jenkins. Mejoras propuestas: fichero de swap, límite de memoria para Jenkins, alerta temprana al 75 % y, en un entorno real, separar CI y clúster en instancias distintas con varios nodos.
@@ -161,7 +177,7 @@ La prueba de memoria (92 % de uso en una instancia sin swap) dejó el nodo de Ku
 ## Seguridad
 
 - El Security Group solo permite SSH (22), Jenkins (8080) y la aplicación (80 y 8081) desde IPs concretas; el 8080 admite además los rangos de webhooks de GitHub.
-- Node Exporter no se expone: se accede por túnel SSH.
+- Node Exporter y Loki no se exponen: métricas y logs viajan por túneles SSH.
 - Node Exporter se ejecuta con un usuario de sistema sin shell y con opciones de endurecimiento de systemd.
 - Ningún secreto se guarda en el repositorio: credenciales en Jenkins y ficheros `.env` locales excluidos por `.gitignore`.
 
@@ -191,8 +207,9 @@ docker compose up -d --build
 | Prometheus | http://localhost:9090 |
 | Alertmanager | http://localhost:9093 |
 | Grafana | http://localhost:3000 |
+| Loki (API) | http://localhost:3100 |
 
-En la EC2, Node Exporter se instala como servicio con `monitoring/ec2/node_exporter.service`, y Nginx con `infra/nginx/zerodowntime.conf`.
+En la EC2, Node Exporter se instala como servicio con `monitoring/ec2/node_exporter.service`, Grafana Alloy con `monitoring/ec2/config.alloy` y Nginx con `infra/nginx/zerodowntime.conf`.
 
 ## Autor
 
