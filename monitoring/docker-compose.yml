@@ -24,6 +24,8 @@ services:
       - "9100"
       - "30080"
       - "30081"
+    depends_on:
+      - loki
 
   prometheus:
     image: prom/prometheus:v3.5.0
@@ -64,6 +66,19 @@ services:
       - /usr/share/zoneinfo:/usr/share/zoneinfo:ro
       - alertmanager-data:/alertmanager
 
+  # Almacen de logs. Recibe los logs de Alloy (EC2) por el tunel SSH inverso.
+  loki:
+    image: grafana/loki:3.5.0
+    container_name: loki
+    restart: unless-stopped
+    command:
+      - -config.file=/etc/loki/loki-config.yml
+    ports:
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - ./loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki-data:/loki
+
   blackbox:
     image: prom/blackbox-exporter:v0.27.0
     container_name: blackbox
@@ -92,8 +107,10 @@ services:
       - grafana-data:/var/lib/grafana
     depends_on:
       - prometheus
+      - loki
 
 volumes:
   prometheus-data:
   grafana-data:
   alertmanager-data:
+  loki-data:

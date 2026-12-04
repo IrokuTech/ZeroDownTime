@@ -1,0 +1,96 @@
+// Grafana Alloy en la EC2: recoge los logs del servidor y los envia a Loki.
+// Loki se ejecuta en el equipo local y es accesible en 127.0.0.1:3100 de la EC2
+// gracias al tunel SSH inverso (ssh -R), sin abrir puertos en el Security Group.
+
+loki.write "local" {
+  endpoint {
+    url = "http://127.0.0.1:3100/loki/api/v1/push"
+  }
+  external_labels = {
+    host = "ec2-zerodowntime",
+  }
+}
+
+// ---------- journald: servicios de systemd (jenkins, docker, ssh, node_exporter...) y kernel ----------
+
+loki.relabel "journal" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+  rule {
+    source_labels = ["__journal__transport"]
+    target_label  = "transport"
+  }
+}
+
+loki.source.journal "journal" {
+  max_age       = "168h"
+  relabel_rules = loki.relabel.journal.rules
+  forward_to    = [loki.write.local.receiver]
+  labels        = { job = "journal" }
+}
+
+// ---------- ficheros de /var/log: syslog, auth.log y Nginx ----------
+
+local.file_match "varlog" {
+  path_targets = [
+    { "__path__" = "/var/log/syslog",           "job" = "syslog" },
+    { "__path__" = "/var/log/auth.log",         "job" = "auth" },
+    { "__path__" = "/var/log/nginx/access.log", "job" = "nginx", "log_type" = "access" },
+    { "__path__" = "/var/log/nginx/error.log",  "job" = "nginx", "log_type" = "error" },
+  ]
+}
+
+loki.source.file "varlog" {
+  targets    = local.file_match.varlog.targets
+  forward_to = [loki.write.local.receiver]
+}
+
+// ---------- pods de la aplicacion (namespaces produccion y pruebas) ----------
+// Se leen a traves de la API de Kubernetes de Minikube con un kubeconfig propio.
+
+discovery.kubernetes "pods" {
+  role            = "pod"
+  kubeconfig_file = "/etc/alloy/kubeconfig"
+
+  namespaces {
+    names = ["produccion", "pruebas"]
+  }
+}
+
+discovery.relabel "pods" {
+  targets = discovery.kubernetes.pods.targets
+
+  rule {
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_name"]
+    target_label  = "pod"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_name"]
+    target_label  = "container"
+  }
+  rule {
+    target_label = "job"
+    replacement  = "kubernetes"
+  }
+}
+
+loki.source.kubernetes "pods" {
+  targets    = discovery.relabel.pods.output
+  forward_to = [loki.write.local.receiver]
+
+  client {
+    kubeconfig_file = "/etc/alloy/kubeconfig"
+  }
+}
