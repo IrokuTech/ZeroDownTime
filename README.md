@@ -139,7 +139,7 @@ Prometheus y Grafana se ejecutan en el equipo local con Docker Compose. **Node E
 
 Grafana carga automáticamente las fuentes de datos y un panel propio con indicadores de estado, gauges de CPU, memoria y disco, series temporales de CPU, memoria, red, carga, disco y servicios de systemd, uso por sistema de ficheros y paneles construidos a partir de los logs (peticiones por código HTTP, accesos SSH, errores del sistema y logs de la aplicación).
 
-![Panel de Grafana](docs/img/grafana-panel.png)
+![Panel de Grafana con 24 horas de datos](docs/img/grafana-panel.png)
 
 Reglas de alerta:
 
@@ -169,6 +169,8 @@ Con LogQL se consultan desde Grafana, junto a las métricas. Algunos resultados 
 - 0 intentos de acceso SSH fallidos: el puerto 22 solo admite una IP concreta.
 - Las peticiones de producción se reparten al 50 % entre las dos réplicas.
 - Al detener Node Exporter, la caída de la métrica `up` coincide con los errores de conexión que registra `sshd` cada 15 segundos, lo que indica que el túnel sigue activo y el fallo está en el servicio.
+
+![Correlación entre la métrica up y los logs del journal en Grafana](docs/img/grafana-logs.png)
 
 ### Hallazgo durante las pruebas
 
